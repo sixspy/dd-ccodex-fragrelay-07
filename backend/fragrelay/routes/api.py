@@ -129,12 +129,35 @@ def formal_messages(authorization: str | None = Header(default=None)) -> list[di
 @router.get("/cold/list")
 def cold_list(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     auth.require_mesh_operator(_token(authorization))
-    return {"items": cold_store.list_cold(), "summary": cold_store.cold_summary()}
+    return {
+        "items": cold_store.list_cold(),
+        "summary": cold_store.cold_summary(),
+        "quarantine_drafts": cold_store.list_quarantine_drafts(),
+    }
+
+
+@router.get("/cold/quarantine")
+def cold_quarantine(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    auth.require_mesh_operator(_token(authorization))
+    return {"items": cold_store.list_quarantine_drafts()}
 
 
 @router.post("/cold/store")
 def cold_store_api(body: ColdStoreBody, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     auth.require_mesh_operator(_token(authorization))
+    from backend.fragrelay import db
+
+    # Side-door guard: a residual may only be filed against a session that
+    # the sending gateway owns. Unknown sessions are accepted as standalone
+    # residuals; known sessions bound to another gateway are rejected so a
+    # foreign callsign can never attach fragments to someone else's message.
+    with db.transaction() as conn:
+        gw = db.fetch_one(conn, "SELECT id FROM mesh_gateways WHERE gateway_code=?", (body.gateway_code,))
+        if not gw:
+            raise HTTPException(status_code=404, detail="网关不存在")
+        sess = db.fetch_one(conn, "SELECT gateway_id FROM burst_sessions WHERE session_key=?", (body.session_key,))
+        if sess and int(sess["gateway_id"]) != int(gw["id"]):
+            raise HTTPException(status_code=400, detail="会话已绑定其它网关，残片禁止挂靠他源会话")
     return cold_store.store_residual(
         body.session_key, body.seq_no, body.payload_b64, body.gateway_code, body.reason
     )

@@ -10,6 +10,8 @@ from typing import Any
 
 from backend.fragrelay import db
 from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst.errors import GatewayBindError
+from backend.fragrelay.coldfrag import store as cold_store
 from backend.fragrelay.mesh import sessions as mesh_sessions
 from backend.fragrelay.relay import promoter
 
@@ -43,91 +45,123 @@ def _version_row(conn, tag: str):
 
 def ingest_fragment(packet: FragmentPacket) -> dict[str, Any]:
     """Mainline fragment ingest with bitmap update and optional promotion."""
-    with db.transaction() as conn:
-        gw = db.fetch_one(conn, "SELECT * FROM mesh_gateways WHERE gateway_code=?", (packet.gateway_code,))
-        if not gw:
-            raise ValueError(f"未知网关 {packet.gateway_code}")
-        ver = _version_row(conn, packet.version_tag)
-        if not ver:
-            raise ValueError(f"协议版本未登记 {packet.version_tag}")
-        if packet.payload_len_safe() > int(ver["max_payload_bytes"]):
-            raise ValueError("分片载荷超过登记上限")
-        if packet.seq_no < 0 or packet.seq_no >= int(ver["seq_wrap"]):
-            raise ValueError("分片序号越界")
-        if packet.computed_checksum() != packet.checksum_hex.lower():
-            raise ValueError("分片校验和不匹配")
+    try:
+        with db.transaction() as conn:
+            return _ingest_in_transaction(conn, packet)
+    except GatewayBindError as bind_err:
+        # cut07 乙路径：错绑片绝不进入他源会话的入站表 / 位图 / 预览 / 正式报文，
+        # 只落发送网关自己的残片冷库隔离草稿（唯一可观测写结局）。
+        return _quarantine_misbound(packet, bind_err)
 
-        session = mesh_sessions.open_or_get_session(
-            conn,
-            session_key=packet.session_key,
-            gateway_id=int(gw["id"]),
-            message_uid=packet.session_key,
-            total_fragments=packet.total,
-            version_tag=packet.version_tag,
-        )
-        session_id = int(session["id"])
 
-        dup = db.fetch_one(
-            conn,
-            "SELECT id FROM fragment_ingress WHERE session_id=? AND seq_no=?",
-            (session_id, packet.seq_no),
-        )
-        if dup:
-            db.journal_event(
-                conn,
-                session_id,
-                "duplicate_fragment",
-                {"seq_no": packet.seq_no, "existing_id": int(dup["id"])},
-            )
-            preview = rebuild_preview(conn, session_id)
-            return {
-                "status": "duplicate",
-                "session_id": session_id,
-                "preview": preview,
-                "bitmap": bitmap.snapshot(conn, session_id),
-            }
+def _quarantine_misbound(packet: FragmentPacket, bind_err: GatewayBindError) -> dict[str, Any]:
+    draft = cold_store.quarantine_wrong_gateway_fragment(
+        session_key=packet.session_key,
+        seq_no=packet.seq_no,
+        total_fragments=packet.total,
+        payload_b64=packet.payload_b64,
+        checksum_hex=packet.checksum_hex.lower(),
+        origin_gateway_id=bind_err.origin_gateway_id,
+        bound_gateway_id=bind_err.bound_gateway_id,
+        version_tag=packet.version_tag,
+        note=str(bind_err),
+    )
+    return {
+        "status": "quarantined_wrong_gateway",
+        "session_key": packet.session_key,
+        "seq_no": packet.seq_no,
+        "quarantine": draft,
+        "origin_gateway_code": bind_err.fragment_gateway_code,
+        "bound_gateway_code": bind_err.bound_gateway_code,
+        "detail": str(bind_err),
+    }
 
-        if packet.total < 1:
-            raise ValueError("总片数非法")
 
-        frag_id = db.execute(
-            conn,
-            """
-            INSERT INTO fragment_ingress(
-                session_id, seq_no, payload_b64, payload_len, checksum_hex, source_gateway_id
-            ) VALUES (?,?,?,?,?,?)
-            """,
-            (
-                session_id,
-                packet.seq_no,
-                packet.payload_b64,
-                len(packet.payload_bytes()),
-                packet.checksum_hex.lower(),
-                int(gw["id"]),
-            ),
-        )
-        bitmap.mark_received(conn, session_id, packet.seq_no, packet.total)
-        preview = rebuild_preview(conn, session_id)
-        snap = bitmap.snapshot(conn, session_id)
+def _ingest_in_transaction(conn, packet: FragmentPacket) -> dict[str, Any]:
+    gw = db.fetch_one(conn, "SELECT * FROM mesh_gateways WHERE gateway_code=?", (packet.gateway_code,))
+    if not gw:
+        raise ValueError(f"未知网关 {packet.gateway_code}")
+    ver = _version_row(conn, packet.version_tag)
+    if not ver:
+        raise ValueError(f"协议版本未登记 {packet.version_tag}")
+    if packet.payload_len_safe() > int(ver["max_payload_bytes"]):
+        raise ValueError("分片载荷超过登记上限")
+    if packet.seq_no < 0 or packet.seq_no >= int(ver["seq_wrap"]):
+        raise ValueError("分片序号越界")
+    if packet.computed_checksum() != packet.checksum_hex.lower():
+        raise ValueError("分片校验和不匹配")
+
+    session = mesh_sessions.open_or_get_session(
+        conn,
+        session_key=packet.session_key,
+        gateway_id=int(gw["id"]),
+        message_uid=packet.session_key,
+        total_fragments=packet.total,
+        version_tag=packet.version_tag,
+    )
+    session_id = int(session["id"])
+
+    dup = db.fetch_one(
+        conn,
+        "SELECT id FROM fragment_ingress WHERE session_id=? AND seq_no=?",
+        (session_id, packet.seq_no),
+    )
+    if dup:
         db.journal_event(
             conn,
             session_id,
-            "fragment_accepted",
-            {"frag_id": frag_id, "seq_no": packet.seq_no, "received_count": snap["received_count"]},
+            "duplicate_fragment",
+            {"seq_no": packet.seq_no, "existing_id": int(dup["id"])},
         )
-
-        promoted = None
-        if snap["is_complete"] and int(ver["is_promotable"]):
-            promoted = promoter.try_promote_session(conn, session_id)
-
+        preview = rebuild_preview(conn, session_id)
         return {
-            "status": "accepted",
+            "status": "duplicate",
             "session_id": session_id,
-            "fragment_id": frag_id,
             "preview": preview,
-            "bitmap": snap,
-            "promoted": promoted,
+            "bitmap": bitmap.snapshot(conn, session_id),
         }
+
+    if packet.total < 1:
+        raise ValueError("总片数非法")
+
+    frag_id = db.execute(
+        conn,
+        """
+        INSERT INTO fragment_ingress(
+            session_id, seq_no, payload_b64, payload_len, checksum_hex, source_gateway_id
+        ) VALUES (?,?,?,?,?,?)
+        """,
+        (
+            session_id,
+            packet.seq_no,
+            packet.payload_b64,
+            len(packet.payload_bytes()),
+            packet.checksum_hex.lower(),
+            int(gw["id"]),
+        ),
+    )
+    bitmap.mark_received(conn, session_id, packet.seq_no, packet.total)
+    preview = rebuild_preview(conn, session_id)
+    snap = bitmap.snapshot(conn, session_id)
+    db.journal_event(
+        conn,
+        session_id,
+        "fragment_accepted",
+        {"frag_id": frag_id, "seq_no": packet.seq_no, "received_count": snap["received_count"]},
+    )
+
+    promoted = None
+    if snap["is_complete"] and int(ver["is_promotable"]):
+        promoted = promoter.try_promote_session(conn, session_id)
+
+    return {
+        "status": "accepted",
+        "session_id": session_id,
+        "fragment_id": frag_id,
+        "preview": preview,
+        "bitmap": snap,
+        "promoted": promoted,
+    }
 
 
 def rebuild_preview(conn, session_id: int) -> dict[str, Any]:

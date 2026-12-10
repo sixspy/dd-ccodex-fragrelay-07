@@ -397,7 +397,7 @@ createApp({
     const openSessions = ref([]);
     const bitmapBoard = ref([]);
     const formalList = ref([]);
-    const coldData = ref({ items: [], summary: {} });
+    const coldData = ref({ items: [], summary: {}, quarantine_drafts: [] });
     const airRows = ref([]);
     const previewKey = ref('MSG-SEED-001');
     const previewData = ref(null);
@@ -533,9 +533,15 @@ createApp({
       loading.value = true;
       try {
         const res = await api('/api/burst/ingest', { method: 'POST', body: JSON.stringify(body) });
+        if (res.status === 'quarantined_wrong_gateway') {
+          error.value = '错绑拦截：该片来自「' + (res.origin_gateway_code || '他源网关') +
+            '」，会话绑定「' + (res.bound_gateway_code || '') +
+            '」，已转入来源网关残片冷库隔离草稿，未拼入正式报文。';
+        }
         burstForm.value.seq_no += 1;
         if (res.promoted) await refreshFormal();
         await refreshBurst();
+        await refreshCold();
       } catch (e) {
         error.value = e.message;
       } finally {
@@ -688,13 +694,31 @@ createApp({
 
         <section v-if="page === 'cold' && token" class="card">
           <h2>残片冷库</h2>
-          <p>存量 {{ coldData.summary.total }} 片</p>
+          <p>存量 {{ coldData.summary.total }} 片 · 错绑隔离草稿 {{ coldData.summary.quarantined_drafts || 0 }} 份</p>
           <table class="data">
             <thead><tr><th>会话</th><th>序</th><th>网关</th><th>原因</th></tr></thead>
             <tbody>
               <tr v-for="c in coldData.items" :key="c.id">
                 <td>{{ c.session_key }}</td><td>{{ c.seq_no }}</td>
                 <td>{{ c.gateway_code }}</td><td>{{ c.reason }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <h2 style="margin-top:20px">错绑隔离草稿（cut07 乙路径）</h2>
+          <p class="sub">隔离草稿归属发送网关自身，永不拼入绑定网关的正式报文。</p>
+          <table class="data">
+            <thead><tr><th>会话</th><th>序</th><th>来源呼号（投片方）</th><th>绑定呼号（会话属主）</th><th>状态</th><th>时间</th></tr></thead>
+            <tbody>
+              <tr v-for="q in coldData.quarantine_drafts" :key="q.id">
+                <td>{{ q.session_key }}</td>
+                <td>{{ q.seq_no }}</td>
+                <td>{{ q.origin_callsign }} ({{ q.origin_gateway_code }})</td>
+                <td>{{ q.bound_callsign || '—' }} ({{ q.bound_gateway_code || '—' }})</td>
+                <td><span class="tag warn">{{ q.state }}</span></td>
+                <td>{{ q.stored_at }}</td>
+              </tr>
+              <tr v-if="!coldData.quarantine_drafts || !coldData.quarantine_drafts.length">
+                <td colspan="6" class="sub">暂无隔离草稿</td>
               </tr>
             </tbody>
           </table>

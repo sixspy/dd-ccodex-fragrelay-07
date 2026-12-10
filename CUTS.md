@@ -19,3 +19,8 @@
 | 15 | 残片冷库混读假绿 | `cut15_cold_mixed_read_green.py` |
 
 默认 `POST /api/cuts/cutNN` 返回 `status: pending`，不写正式报文册。
+
+## 已接入主写路径
+
+- **cut07 会话错绑网关（fragrelay-07，乙路径）**：错绑片不进入入站表 / 位图 / 拼包预览 / 正式报文，转入**发送网关自己的残片冷库隔离草稿**（`quarantine_drafts` + `cold_fragments` 同源两记）。他源正式报文裁定前零增，绑定网关齐套后一次成型。投递完整分片包时 `verdict=guarded`；空载荷探针仍返回 `pending`。
+- **cut12 双网关争用**：经 `gateway_locks` 写锁与会话绑定裁定，争用负方隔离或 `contention_blocked`，并发下正式报文册无双成、无裸 UNIQUE 异常。

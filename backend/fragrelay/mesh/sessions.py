@@ -8,6 +8,36 @@ from typing import Any
 
 from backend.fragrelay import db
 from backend.fragrelay.burst import bitmap
+from backend.fragrelay.burst.errors import GatewayBindError
+
+
+def get_session_by_key(conn: sqlite3.Connection, session_key: str) -> sqlite3.Row | None:
+    return db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
+
+
+def get_gateway_by_code(conn: sqlite3.Connection, gateway_code: str) -> sqlite3.Row | None:
+    return db.fetch_one(conn, "SELECT * FROM mesh_gateways WHERE gateway_code=?", (gateway_code,))
+
+
+def _gateway_code(conn: sqlite3.Connection, gateway_id: int) -> str:
+    row = db.fetch_one(conn, "SELECT gateway_code FROM mesh_gateways WHERE id=?", (gateway_id,))
+    return row["gateway_code"] if row else f"gw#{gateway_id}"
+
+
+def assert_gateway_binding(conn: sqlite3.Connection, session: sqlite3.Row, gateway_id: int) -> None:
+    """Adjudicate a fragment against the session's bound gateway.
+
+    A mismatch is a cut07 wrong-binding event: callers must quarantine the
+    fragment in the sending gateway's own cold draft rather than write it.
+    """
+    if int(session["gateway_id"]) != gateway_id:
+        raise GatewayBindError(
+            session_key=str(session["session_key"]),
+            bound_gateway_id=int(session["gateway_id"]),
+            origin_gateway_id=gateway_id,
+            bound_gateway_code=_gateway_code(conn, int(session["gateway_id"])),
+            fragment_gateway_code=_gateway_code(conn, gateway_id),
+        )
 
 
 def open_or_get_session(
@@ -19,21 +49,30 @@ def open_or_get_session(
     version_tag: str,
     window_ms: int = 8000,
 ) -> sqlite3.Row:
-    existing = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE session_key=?", (session_key,))
+    existing = get_session_by_key(conn, session_key)
     if existing:
-        if int(existing["gateway_id"]) != gateway_id:
-            raise ValueError("会话已绑定其它网关")
+        assert_gateway_binding(conn, existing, gateway_id)
         if int(existing["total_fragments"]) != total_fragments:
             raise ValueError("总片数与已开会话不一致")
         return existing
     sid = db.execute(
         conn,
         """
-        INSERT INTO burst_sessions(session_key, gateway_id, message_uid, total_fragments, version_tag, window_ms)
+        INSERT OR IGNORE INTO burst_sessions(session_key, gateway_id, message_uid, total_fragments, version_tag, window_ms)
         VALUES (?,?,?,?,?,?)
         """,
         (session_key, gateway_id, message_uid, total_fragments, version_tag, window_ms),
     )
+    if not sid:
+        # Concurrent first-fragment race (cut12): another gateway won the
+        # insert. Re-read and let the binding adjudication rule the loser.
+        winner = get_session_by_key(conn, session_key)
+        if winner is not None:
+            assert_gateway_binding(conn, winner, gateway_id)
+            if int(winner["total_fragments"]) != total_fragments:
+                raise ValueError("总片数与已开会话不一致")
+            return winner
+        raise ValueError("会话开窗竞争异常，请重试")
     bitmap.ensure_bitmap(conn, sid, total_fragments)
     db.journal_event(conn, sid, "session_opened", {"session_key": session_key, "gateway_id": gateway_id})
     row = db.fetch_one(conn, "SELECT * FROM burst_sessions WHERE id=?", (sid,))

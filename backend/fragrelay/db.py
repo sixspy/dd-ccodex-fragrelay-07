@@ -151,6 +151,29 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS quarantine_drafts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_key TEXT NOT NULL,
+        seq_no INTEGER NOT NULL,
+        total_fragments INTEGER NOT NULL,
+        payload_b64 TEXT NOT NULL,
+        checksum_hex TEXT NOT NULL,
+        origin_gateway_id INTEGER NOT NULL REFERENCES mesh_gateways(id),
+        bound_gateway_id INTEGER REFERENCES mesh_gateways(id),
+        version_tag TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'quarantined',
+        note TEXT,
+        stored_at TEXT NOT NULL DEFAULT (datetime('now')),
+        adjudicated_at TEXT
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_quarantine_session ON quarantine_drafts(session_key);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_quarantine_gateway ON quarantine_drafts(origin_gateway_id);
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_frag_session ON fragment_ingress(session_id);
     """,
     """
